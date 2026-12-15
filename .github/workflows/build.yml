@@ -1,0 +1,98 @@
+name: Build kernel
+
+on:
+  push:
+    branches: [nftables-containers]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEFCONFIG: atoll_defconfig
+  KERNEL_NAME: Lightning-McQueen
+  # Same toolchains/AnyKernel3 as build.sh, pinned to known-good commits
+  CLANG_REPO: https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git
+  CLANG_REF: 54220fd601050b350b2af7adc913089ebf0e7aed   # lineage-20.0
+  GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-9.3.git
+  GCC_REF: 67a3f5ce26f4e0488ec957da8603ce278f6b4bcd     # lineage-23.0
+  AK3_REPO: https://github.com/theshaenix/AnyKernel3.git
+  AK3_REF: f1d4fc3dc76eec5b9385eaa8ea617c89b429a539
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip python3 git
+
+      - name: Fetch toolchains and AnyKernel3
+        run: |
+          fetch() { # repo ref dir
+            git init -q "$3" && git -C "$3" fetch -q --depth=1 "$1" "$2" && git -C "$3" checkout -q FETCH_HEAD
+          }
+          fetch "$CLANG_REPO" "$CLANG_REF" "$HOME/toolchains/clang"
+          fetch "$GCC_REPO"   "$GCC_REF"   "$HOME/toolchains/gcc"
+          fetch "$AK3_REPO"   "$AK3_REF"   "$HOME/AnyKernel3"
+          echo "$HOME/toolchains/clang/bin" >> "$GITHUB_PATH"
+          echo "$HOME/toolchains/gcc/bin"   >> "$GITHUB_PATH"
+
+      - name: Configure
+        run: |
+          clang --version | head -1
+          aarch64-linux-gcc --version | head -1
+          make O=out ARCH=arm64 "$DEFCONFIG"
+          # Fail early if the nftables/container options were dropped by Kconfig
+          for opt in NF_TABLES USER_NS PID_NS IPC_NS MEMCG CGROUP_PIDS CGROUP_DEVICE KSU; do
+            grep -qx "CONFIG_${opt}=y" out/.config || { echo "::error::CONFIG_${opt} is not =y"; exit 1; }
+          done
+
+      - name: Compile
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux- \
+            2>&1 | tee out/build.log
+          test -f out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Package AnyKernel3 zip
+        id: pkg
+        run: |
+          name="${KERNEL_NAME}-$(date +%Y%m%d-%H%M)-${GITHUB_SHA::7}"
+          cp out/arch/arm64/boot/Image.gz-dtb "$HOME/AnyKernel3/zImage"
+          if [ -f out/arch/arm64/boot/dtbo.img ]; then cp out/arch/arm64/boot/dtbo.img "$HOME/AnyKernel3/"; fi
+          (cd "$HOME/AnyKernel3" && zip -r9 "$GITHUB_WORKSPACE/$name.zip" . -x '.git*' 'README.md' '*.zip')
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.name }}.zip
+          if-no-files-found: error
+
+      - name: Upload build log and config
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            out/build.log
+            out/.config
+          if-no-files-found: ignore
